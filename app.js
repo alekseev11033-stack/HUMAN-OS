@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id), video=$('video'), canvas=$('canvas'),ctx=canvas.getContext('2d');
 let history=[],goal=30;try{history=JSON.parse(localStorage.getItem('push-history')||'[]');goal=Number(localStorage.getItem('push-goal'))||30}catch{}
+let lastSample=0, elapsed=0, badSince=0, downAt=0;
 let count=0,active=false,stream,model,frame,last=-1,mode='push',step=0,cal=[],capture=0,samples=[],phase='ready',stable=0,lost=0,sm=null,deadline=0;
 const day=(d=new Date())=>`${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`;
 function render(){let today=history.filter(x=>x.day===day()).reduce((a,x)=>a+x.n,0);$('today').textContent=today;$('goalText').textContent='из '+goal;$('ring').style.setProperty('--p',Math.min(100,today/goal*100)+'%');$('best').textContent=Math.max(0,...history.map(x=>x.n));$('xp').textContent=history.reduce((a,x)=>a+x.n*10,0);let d=new Date(),s=0;if(!history.some(x=>x.day===day(d)))d.setDate(d.getDate()-1);while(history.some(x=>x.day===day(d))){s++;d.setDate(d.getDate()-1)}$('streak').textContent=s;$('history').replaceChildren(...history.slice(-20).reverse().map(x=>{let li=document.createElement('li');li.textContent=x.day+' — '+x.n+' · '+(x.mode==='burpee'?'бёрпи':'отжимания');return li}));$('count').textContent=count}
@@ -13,31 +14,38 @@ function median(a){return [...a].sort((x,y)=>x-y)[Math.floor(a.length/2)]}functi
 function progress(f){let up=cal[mode==='push'?0:1],down=cal[mode==='push'?1:2];for(let [k,min] of [['gap',.10],['sy',.035],['elbow',20]]){if([f[k],up[k],down[k]].every(Number.isFinite)&&Math.abs(down[k]-up[k])>=min)return (f[k]-up[k])/(down[k]-up[k]);}return NaN}
 function hold(condition,next){if(condition){if(++stable>=2){phase=next;stable=0;return true}}else stable=0;return false}
 function rep(){count++;render();say(count)}
-function clearHold(){capture=0;samples=[];}
+function clearHold(){capture=0;samples=[];elapsed=0;lastSample=0;}
 function calibration(f,now){
  const standing=mode==='burpee'&&step===0;
  const upper=step===(mode==='push'?0:1);
  const u=cal[mode==='push'?0:1];
- const valid=standing?f.head!==null&&f.foot!==null&&f.foot-f.head>.35:
- upper?f.gap>.45&&(f.elbow===null||f.elbow>140)&&(mode==='push'||f.sy>cal[0].sy+.12):
- u&&u.gap-f.gap>Math.max(.12,u.gap*.22)&& (f.elbow===null||f.elbow<145);
- if(!valid){clearHold();status(instructions()[step]);return;}
- const anchor=samples[0];
- if(!capture||now-(samples.at(-1)?.time??now)>500||anchor&&(Math.abs(f.gap-anchor.gap)>.10||Math.abs(f.sy-anchor.sy)>.025||(standing&&Math.abs(f.foot-anchor.foot)>.025))){clearHold();capture=now;}
- samples.push({...f,time:now});
- const remaining=Math.max(0,Math.ceil((3000-(now-capture))/1000));
- status('Держи положение: '+remaining+' сек');
- if(now-capture<3000||samples.length<5)return;
+ const valid=standing?f.head!==null&&f.foot!==null&&f.foot-f.head>.25:
+ upper?f.wy-f.sy>.025&&(mode==='push'||f.sy>cal[0].sy+.07):
+ u&&(u.gap-f.gap>.07||f.sy-u.sy>.018);
+ if(!valid){lastSample=0;status(instructions()[step]+' · '+Math.ceil((3000-elapsed)/1000)+' сек');return;}
+ if(lastSample)elapsed+=Math.min(250,now-lastSample);
+ lastSample=now;samples.push({...f,time:now});
+ status('Держи положение: '+Math.max(0,Math.ceil((3000-elapsed)/1000))+' сек');
+ if(elapsed<3000||samples.length<5)return;
+ if(!upper&&!standing){const d=aggregate(samples);if(Math.abs(d.gap-u.gap)<.07&&Math.abs(d.sy-u.sy)<.018){clearHold();status('Опустись немного ниже');return;}}
  cal.push(aggregate(samples));step++;clearHold();
  if(step===instructions().length){phase=mode==='push'?'ready':'stand';status(mode==='push'?'Готово! Выпрями руки, затем начинай.':'Готово! Встань прямо, затем начинай.');say(mode==='push'?'Калибровка завершена. Выпрями руки и начинай.':'Калибровка завершена. Встань прямо и начинай.');if(mode==='burpee')phase='returnStand';}
  else{status(instructions()[step]);say(instructions()[step]);}
 }
 function process(f,now){if(step<instructions().length){calibration(f,now);return;}
-let q=progress(f);if(mode==='push'){const u=cal[0],d=cal[1];const grounded=Math.abs(f.wy-u.wy)<.065 && f.sy>=Math.min(u.sy,d.sy)-.065 && f.sy<=Math.max(u.sy,d.sy)+.07 && f.width>u.width*.65 && f.width<u.width*1.55; if(!grounded){phase='ready';stable=0;status('Вернись в упор — счёт на паузе');return;} q=(f.gap-u.gap)/(d.gap-u.gap);status(phase==='down'?'Выпрями руки':'Опускайся вниз');if(phase==='ready')hold(q<.25,'up');else if(phase==='up')hold(q>.72,'down');else if(hold(q<.25,'up'))rep();return}
+let q=progress(f);if(mode==='push'){
+ const u=cal[0],d=cal[1];
+ const span=Math.abs(d.sy-u.sy), wristTol=Math.max(.12,Math.abs(d.wy-u.wy)+.08);
+ const grounded=Math.abs(f.wy-(u.wy+d.wy)/2)<wristTol && f.sy>Math.min(u.sy,d.sy)-Math.max(.10,span*.8) && f.sy<Math.max(u.sy,d.sy)+Math.max(.12,span*.8);
+ if(!grounded||!Number.isFinite(q)){if(!badSince)badSince=now;stable=0;if(now-badSince>350){phase='ready';sm=null;}status('Вернись в упор — счёт на паузе');return;}
+ badSince=0;sm=sm===null?q:sm*.25+q*.75;q=sm;
+ status(phase==='down'?'Выпрями руки':'Опускайся вниз');
+ if(phase==='ready')hold(q<.38,'up');else if(phase==='up'){if(hold(q>.60,'down'))downAt=now;}else if(now-downAt>120&&hold(q<.38,'up'))rep();return}
+
 let st=cal[0],up=cal[1];let floor=Math.abs(f.sy-up.sy)<Math.max(.10,Math.abs(st.sy-up.sy)*.35);let standing=f.head!==null&&Math.abs(f.sy-st.sy)<.12&&f.head<st.head+.10;let jump=f.foot!==null&&f.head!==null&&f.foot<st.foot-.025&&f.head<st.head-.018;
 switch(phase){case 'returnStand':status('Встань прямо для начала');hold(standing,'stand');break;case 'stand':status('Переходи в упор');hold(floor&&q<.4,'plank');break;case 'plank':status('Отожмись вниз');hold(floor&&q>.72,'low');break;case 'low':status('Выпрями руки');hold(floor&&q<.3,'rise');break;case 'rise':status('Встань и прыгни');if(jump){phase='air';deadline=now+2500;stable=0}else if(standing)phase='jump';break;case 'jump':status('Прыгни вверх, стопы в кадре');if(jump){phase='air';deadline=now+2500;stable=0}break;case 'air':status('Приземлись');if(now>deadline){phase='stand';stable=0}else if(hold(standing&&f.foot!==null&&Math.abs(f.foot-st.foot)<.045,'stand'))rep();break;}}
-function tick(){if(!active)return;try{if(video.readyState>=2&&video.currentTime!==last){last=video.currentTime;canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0);let r=model.detectForVideo(video,performance.now()),p=r.landmarks[0],w=r.worldLandmarks[0],now=performance.now();let f=p?features(p,w):null;if(p){ctx.strokeStyle='#45d39a';ctx.lineWidth=3;for(let [i,j] of [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,25],[24,26],[25,27],[26,28]]){if((p[i].visibility??0)<.45||(p[j].visibility??0)<.45)continue;ctx.beginPath();ctx.moveTo(p[i].x*canvas.width,p[i].y*canvas.height);ctx.lineTo(p[j].x*canvas.width,p[j].y*canvas.height);ctx.stroke()}}if(f){lost=0;process(f,now)}else{stable=0;if(!lost)lost=now;if(now-lost>1200&&step>=instructions().length)phase=mode==='push'?'ready':'stand';if(step<instructions().length)clearHold();status('Нужны плечо и кисть хотя бы одной руки. Проверь, что они в кадре.')}}}catch(e){status('Ошибка распознавания: '+e.message);finish(false);return}frame=requestAnimationFrame(tick)}
-function resetCal(){step=0;cal=[];clearHold();stable=0;phase='ready';status(instructions()[0]);say(instructions()[0]);}
+function tick(){if(!active)return;try{if(video.readyState>=2&&video.currentTime!==last){last=video.currentTime;canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0);let r=model.detectForVideo(video,performance.now()),p=r.landmarks[0],w=r.worldLandmarks[0],now=performance.now();let f=p?features(p,w):null;if(p){ctx.strokeStyle='#45d39a';ctx.lineWidth=3;for(let [i,j] of [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,25],[24,26],[25,27],[26,28]]){if((p[i].visibility??0)<.45||(p[j].visibility??0)<.45)continue;ctx.beginPath();ctx.moveTo(p[i].x*canvas.width,p[i].y*canvas.height);ctx.lineTo(p[j].x*canvas.width,p[j].y*canvas.height);ctx.stroke()}}if(f){lost=0;process(f,now)}else{stable=0;if(!lost)lost=now;if(now-lost>1200&&step>=instructions().length)phase=mode==='push'?'ready':'stand';if(step<instructions().length)lastSample=0;status('Нужны плечо и кисть хотя бы одной руки. Проверь, что они в кадре.')}}}catch(e){status('Ошибка распознавания: '+e.message);finish(false);return}frame=requestAnimationFrame(tick)}
+function resetCal(){sm=null;badSince=0;downAt=0;step=0;cal=[];clearHold();stable=0;phase='ready';status(instructions()[0]);say(instructions()[0]);}
 function finish(save=true){active=false;cancelAnimationFrame(frame);stream?.getTracks().forEach(t=>t.stop());video.srcObject=null;if(save&&count){history.push({day:day(),n:count,mode});localStorage.setItem('push-history',JSON.stringify(history));status('Подход сохранён: '+count)}$('start').disabled=false;$('stop').disabled=true;$('mode').disabled=false;$('camera').disabled=false;render()}
 $('stop').onclick=()=>finish();$('start').onclick=async()=>{if(!navigator.mediaDevices?.getUserMedia){status('Открой по HTTPS в Safari.');return}$('start').disabled=true;try{status('Загрузка модели…');if(!model){const {FilesetResolver,PoseLandmarker}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm');const files=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');model=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'},runningMode:'VIDEO',numPoses:1})}stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:$('camera').value,width:{ideal:720},height:{ideal:960}},audio:false});video.srcObject=stream;await video.play();mode=$('mode').value;count=0;last=-1;lost=0;active=true;$('stop').disabled=false;$('mode').disabled=true;$('camera').disabled=true;resetCal();render();tick()}catch(e){status('Не удалось запустить: '+e.message);finish(false)}};if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
 
