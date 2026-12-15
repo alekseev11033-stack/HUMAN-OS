@@ -32,7 +32,36 @@ function calibration(f,now){
  if(step===instructions().length){phase=mode==='push'?'ready':'stand';status(mode==='push'?'Готово! Выпрями руки, затем начинай.':'Готово! Встань прямо, затем начинай.');say(mode==='push'?'Калибровка завершена. Выпрями руки и начинай.':'Калибровка завершена. Встань прямо и начинай.');if(mode==='burpee')phase='returnStand';}
  else{status(instructions()[step]);say(instructions()[step]);}
 }
-function process(f,now){if(step<instructions().length){calibration(f,now);return;}
+// Push-up mode uses one fixed image-space signal, never switches metrics mid-rep.
+let pushStageAt=0,pushSince=0,pushFrames=[],pushLastRep=-Infinity,pushLowAt=0;
+function pushTransition(next,now){phase=next;pushSince=0;pushStageAt=now;}
+function pushHeld(ok,now,ms){if(!ok){pushSince=0;return false}if(!pushSince)pushSince=now;return now-pushSince>=ms;}
+function pushProcess(f,now){
+ const signal=f.wy-f.sy;
+ if(step<2){
+  if(!pushStageAt)pushStageAt=now;
+  if(step===0 && signal<.025){status('Прими верхний упор');return;}
+  if(step===1 && now-pushStageAt<1800){status('Опустись в обычное нижнее положение');return;}
+  if(!pushFrames.length)pushStageAt=now;
+  pushFrames.push({...f,signal});
+  const left=Math.max(0,3000-(now-pushStageAt));
+  status((step===0?'Верхнее':'Нижнее')+' положение · '+Math.ceil(left/1000)+' сек');
+  if(left>0||pushFrames.length<5)return;
+  cal.push(aggregate(pushFrames));pushFrames=[];step++;pushStageAt=now;
+  if(step===1){say('Опустись вниз и держи три секунды');return;}
+  if(cal[0].signal-cal[1].signal<.012){step=0;cal=[];pushStageAt=0;status('Положения слишком похожи. Начни с прямых рук');say('Повтори калибровку с верхнего упора');return;}
+  pushTransition('ready',now);status('Калибровка завершена. Поднимись, первый подъём не считаю');say('Калибровка завершена. Поднимись и начинай');return;
+ }
+ const u=cal[0],d=cal[1],span=u.signal-d.signal;
+ const q=(u.signal-signal)/span;
+ const grounded=Math.abs(f.wy-(u.wy+d.wy)/2)<Math.max(.055,Math.abs(u.wy-d.wy)+.035)&&f.sy>u.sy-Math.max(.045,span*.65);
+ if(!grounded||!Number.isFinite(q)){pushTransition('ready',now);sm=null;status('Счёт на паузе. Вернись в упор');return;}
+ sm=sm===null?q:sm*.65+q*.35;
+ if(phase==='ready'){status('Выпрями руки');if(pushHeld(sm<.30,now,220))pushTransition('up',now);}
+ else if(phase==='up'){status('Опускайся');if(pushHeld(sm>.68,now,180)){pushLowAt=now;pushTransition('down',now);}}
+ else if(phase==='down'){status('Поднимайся');if(pushHeld(sm<.30,now,180)&&now-pushLowAt>=250&&now-pushLastRep>=650){pushLastRep=now;pushTransition('up',now);rep();}}
+}
+function process(f,now){if(mode==='push'){pushProcess(f,now);return;}if(step<instructions().length){calibration(f,now);return;}
 let q=progress(f);if(mode==='push'){
  const u=cal[0],d=cal[1];
  const span=Math.abs(d.sy-u.sy), wristTol=Math.max(.12,Math.abs(d.wy-u.wy)+.08);
@@ -44,8 +73,8 @@ let q=progress(f);if(mode==='push'){
 
 let st=cal[0],up=cal[1];let floor=Math.abs(f.sy-up.sy)<Math.max(.10,Math.abs(st.sy-up.sy)*.35);let standing=f.head!==null&&Math.abs(f.sy-st.sy)<.12&&f.head<st.head+.10;let jump=f.foot!==null&&f.head!==null&&f.foot<st.foot-.025&&f.head<st.head-.018;
 switch(phase){case 'returnStand':status('Встань прямо для начала');hold(standing,'stand');break;case 'stand':status('Переходи в упор');hold(floor&&q<.4,'plank');break;case 'plank':status('Отожмись вниз');hold(floor&&q>.72,'low');break;case 'low':status('Выпрями руки');hold(floor&&q<.3,'rise');break;case 'rise':status('Встань и прыгни');if(jump){phase='air';deadline=now+2500;stable=0}else if(standing)phase='jump';break;case 'jump':status('Прыгни вверх, стопы в кадре');if(jump){phase='air';deadline=now+2500;stable=0}break;case 'air':status('Приземлись');if(now>deadline){phase='stand';stable=0}else if(hold(standing&&f.foot!==null&&Math.abs(f.foot-st.foot)<.045,'stand'))rep();break;}}
-function tick(){if(!active)return;try{if(video.readyState>=2&&video.currentTime!==last){last=video.currentTime;canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0);let r=model.detectForVideo(video,performance.now()),p=r.landmarks[0],w=r.worldLandmarks[0],now=performance.now();let f=p?features(p,w):null;if(p){ctx.strokeStyle='#45d39a';ctx.lineWidth=3;for(let [i,j] of [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,25],[24,26],[25,27],[26,28]]){if((p[i].visibility??0)<.45||(p[j].visibility??0)<.45)continue;ctx.beginPath();ctx.moveTo(p[i].x*canvas.width,p[i].y*canvas.height);ctx.lineTo(p[j].x*canvas.width,p[j].y*canvas.height);ctx.stroke()}}if(f){lost=0;process(f,now)}else{stable=0;if(!lost)lost=now;if(now-lost>1200&&step>=instructions().length)phase=mode==='push'?'ready':'stand';if(step<instructions().length)lastSample=0;status('Нужны плечо и кисть хотя бы одной руки. Проверь, что они в кадре.')}}}catch(e){status('Ошибка распознавания: '+e.message);finish(false);return}frame=requestAnimationFrame(tick)}
-function resetCal(){sm=null;badSince=0;downAt=0;step=0;cal=[];clearHold();stable=0;phase='ready';status(instructions()[0]);say(instructions()[0]);}
+function tick(){if(!active)return;try{if(video.readyState>=2&&video.currentTime!==last){last=video.currentTime;canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0);let r=model.detectForVideo(video,performance.now()),p=r.landmarks[0],w=r.worldLandmarks[0],now=performance.now();let f=p?features(p,w):null;if(p){ctx.strokeStyle='#45d39a';ctx.lineWidth=3;for(let [i,j] of [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,25],[24,26],[25,27],[26,28]]){if((p[i].visibility??0)<.45||(p[j].visibility??0)<.45)continue;ctx.beginPath();ctx.moveTo(p[i].x*canvas.width,p[i].y*canvas.height);ctx.lineTo(p[j].x*canvas.width,p[j].y*canvas.height);ctx.stroke()}}if(f){lost=0;process(f,now);if(mode==='push')lastSample=now;}else{stable=0;if(mode==='push'){pushSince=0;if(step<2&&pushFrames.length)pushStageAt+=Math.min(250,now-(lastSample||now));}if(!lost)lost=now;if(now-lost>1200&&step>=instructions().length)phase=mode==='push'?'ready':'stand';if(step<instructions().length&&mode!=='push')lastSample=0;status('Нужны плечо и кисть хотя бы одной руки. Проверь, что они в кадре.')}}}catch(e){status('Ошибка распознавания: '+e.message);finish(false);return}frame=requestAnimationFrame(tick)}
+function resetCal(){pushStageAt=0;pushSince=0;pushFrames=[];pushLastRep=-Infinity;pushLowAt=0;sm=null;badSince=0;downAt=0;step=0;cal=[];clearHold();stable=0;phase='ready';status(instructions()[0]);say(instructions()[0]);}
 function finish(save=true){active=false;cancelAnimationFrame(frame);stream?.getTracks().forEach(t=>t.stop());video.srcObject=null;if(save&&count){history.push({day:day(),n:count,mode});localStorage.setItem('push-history',JSON.stringify(history));status('Подход сохранён: '+count)}$('start').disabled=false;$('stop').disabled=true;$('mode').disabled=false;$('camera').disabled=false;render()}
 $('stop').onclick=()=>finish();$('start').onclick=async()=>{if(!navigator.mediaDevices?.getUserMedia){status('Открой по HTTPS в Safari.');return}$('start').disabled=true;try{status('Загрузка модели…');if(!model){const {FilesetResolver,PoseLandmarker}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm');const files=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');model=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'},runningMode:'VIDEO',numPoses:1})}stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:$('camera').value,width:{ideal:720},height:{ideal:960}},audio:false});video.srcObject=stream;await video.play();mode=$('mode').value;count=0;last=-1;lost=0;active=true;$('stop').disabled=false;$('mode').disabled=true;$('camera').disabled=true;resetCal();render();tick()}catch(e){status('Не удалось запустить: '+e.message);finish(false)}};if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
 
